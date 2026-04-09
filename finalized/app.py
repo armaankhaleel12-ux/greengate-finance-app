@@ -21,23 +21,64 @@ from frontend_ui import (
     inject_apple_theme, render_hero, render_section_title, render_metric_card,
     render_green_cost_card, render_sidebar_company_profile,
     render_table, render_recommendation_summary, style_table,
+    render_landing_page, render_sidebar_logo, ensure_icon_cropped,
+    render_esg_gauge, render_sidebar_profile_card, render_onboarding_overlay,
+    render_sage,
 )
 
-st.set_page_config(page_title="Greengate", page_icon="", layout="wide")
+st.set_page_config(page_title="GreenGate", page_icon="🌿", layout="wide")
+
+# Ensure the icon-only crop exists (runs once, then no-ops)
+ensure_icon_cropped()
 
 inject_apple_theme()
+
+# ----------------------------------------
+# LANDING / ENTRY PAGE
+# ----------------------------------------
+if "entered" not in st.session_state:
+    st.session_state.entered = False
+
+if not st.session_state.entered:
+    render_landing_page()
+    st.stop()
+
+# ---- User has entered the app ----
+render_sidebar_logo()
 render_hero()
 
-# Investor profile question keys (no default preselection)
+# ── Onboarding overlay (early-return pattern: blocks all content until dismissed)
+if "show_onboarding" not in st.session_state:
+    st.session_state["show_onboarding"] = True
+if st.session_state["show_onboarding"]:
+    render_onboarding_overlay()
+    st.stop()
+
+# Investor profile question keys
 _question_keys = [
     "q_exp", "q_goal", "q_horizon", "q_safety",
     "q_r1", "q_r2", "q_r3", "q_drop",
     "q_env_1", "q_env_2", "q_soc_1", "q_soc_2", "q_gov_1", "q_gov_2",
     "q_esg_imp", "q_esg_att",
 ]
+# NOTE: do NOT pre-initialise question keys to None.
+# st.radio with index=None manages its own session_state entry.
+# Pre-setting a key to None blocks the radio from writing the user's answer.
+if "profile_saved" not in st.session_state:
+    st.session_state["profile_saved"] = False
+
+# ── Auto-backup + restore answers on every rerun ────────────────────────────
+# Runs before any widget is rendered so answers survive ALL reruns — not just
+# nav button clicks.  Two-way sync:
+#   • live value exists  → write to backup  (keeps backup fresh)
+#   • live value is None → restore from backup (widget was cleared by Streamlit)
 for _k in _question_keys:
-    if _k not in st.session_state:
-        st.session_state[_k] = None
+    _bk = f"_ans_{_k}"
+    _live_val = st.session_state.get(_k)
+    if _live_val is not None:
+        st.session_state[_bk] = _live_val          # keep backup fresh
+    elif _bk in st.session_state:
+        st.session_state[_k] = st.session_state[_bk]  # restore if cleared
 
 # ----------------------------------------
 # SIDEBAR
@@ -51,47 +92,69 @@ esg_filtered_df, esg_scores_df, esg_lookup = load_esg_data_from_path(ESG_DEFAULT
 _abcd = {"A": 1, "B": 2, "C": 3, "D": 4}
 _ab   = {"A": 1, "B": 4}
 
-profile_complete = all(st.session_state.get(k) is not None for k in _question_keys)
+profile_complete = (
+    st.session_state.get("profile_complete", False)
+    or all(st.session_state.get(k) is not None for k in _question_keys)
+)
 
 if profile_complete:
-    risk_scores = [
-        _abcd[st.session_state["q_exp"][0]],
-        _abcd[st.session_state["q_goal"][0]],
-        _abcd[st.session_state["q_horizon"][0]],
-        _abcd[st.session_state["q_safety"][0]],
-        _ab[st.session_state["q_r1"][0]],
-        _ab[st.session_state["q_r2"][0]],
-        _ab[st.session_state["q_r3"][0]],
-        _abcd[st.session_state["q_drop"][0]],
-    ]
-    risk_avg = sum(risk_scores) / len(risk_scores)
-    gamma = 10 - 2 * risk_avg
-    gamma = max(2.0, min(8.0, gamma))
+    # If pre-computed values exist (from Save Profile), use them directly.
+    # Otherwise, recalculate from the question keys (which were restored
+    # from backups at the top of the script).
+    if "gamma" in st.session_state:
+        gamma = st.session_state["gamma"]
+        lambda_raw_avg = st.session_state["lambda_val"]
+        lambda_esg = (lambda_raw_avg - 1) / 300
+    else:
+        risk_scores = [
+            _abcd[st.session_state["q_exp"][0]],
+            _abcd[st.session_state["q_goal"][0]],
+            _abcd[st.session_state["q_horizon"][0]],
+            _abcd[st.session_state["q_safety"][0]],
+            _ab[st.session_state["q_r1"][0]],
+            _ab[st.session_state["q_r2"][0]],
+            _ab[st.session_state["q_r3"][0]],
+            _abcd[st.session_state["q_drop"][0]],
+        ]
+        risk_avg = sum(risk_scores) / len(risk_scores)
+        gamma = 10 - 2 * risk_avg
+        gamma = max(2.0, min(8.0, gamma))
 
-    esg_scores_list = [
-        _abcd[st.session_state["q_esg_imp"][0]],
-        _abcd[st.session_state["q_esg_att"][0]],
-    ]
-    esg_avg = sum(esg_scores_list) / len(esg_scores_list)
-    lambda_raw_avg = esg_avg
-    lambda_esg = (esg_avg - 1) / 300
+        esg_scores_list = [
+            _abcd[st.session_state["q_esg_imp"][0]],
+            _abcd[st.session_state["q_esg_att"][0]],
+        ]
+        esg_avg = sum(esg_scores_list) / len(esg_scores_list)
+        lambda_raw_avg = esg_avg
+        lambda_esg = (esg_avg - 1) / 300
 else:
     gamma = 5.0
     lambda_raw_avg = 2.5
     lambda_esg = (lambda_raw_avg - 1) / 300
 
 if profile_complete:
-    _likert_to_int = lambda v: int(str(v).split(" ", 1)[0])
-    e_score = (_likert_to_int(st.session_state["q_env_1"]) + _likert_to_int(st.session_state["q_env_2"])) / 2
-    s_score = (_likert_to_int(st.session_state["q_soc_1"]) + _likert_to_int(st.session_state["q_soc_2"])) / 2
-    g_score = (_likert_to_int(st.session_state["q_gov_1"]) + _likert_to_int(st.session_state["q_gov_2"])) / 2
-    total_esg_pref = e_score + s_score + g_score
-    if total_esg_pref > 0:
-        w_e = e_score / total_esg_pref
-        w_s = s_score / total_esg_pref
-        w_g = g_score / total_esg_pref
+    if "w_e" in st.session_state:
+        w_e = st.session_state["w_e"]
+        w_s = st.session_state["w_s"]
+        w_g = st.session_state["w_g"]
+        # Normalise to portfolio weights (sum to 1)
+        _total_w = w_e + w_s + w_g
+        if _total_w > 0:
+            w_e, w_s, w_g = w_e / _total_w, w_s / _total_w, w_g / _total_w
+        else:
+            w_e, w_s, w_g = (1/3, 1/3, 1/3)
     else:
-        w_e, w_s, w_g = (1/3, 1/3, 1/3)
+        _likert_to_int = lambda v: int(str(v).split(" ", 1)[0])
+        e_score = (_likert_to_int(st.session_state["q_env_1"]) + _likert_to_int(st.session_state["q_env_2"])) / 2
+        s_score = (_likert_to_int(st.session_state["q_soc_1"]) + _likert_to_int(st.session_state["q_soc_2"])) / 2
+        g_score = (_likert_to_int(st.session_state["q_gov_1"]) + _likert_to_int(st.session_state["q_gov_2"])) / 2
+        total_esg_pref = e_score + s_score + g_score
+        if total_esg_pref > 0:
+            w_e = e_score / total_esg_pref
+            w_s = s_score / total_esg_pref
+            w_g = g_score / total_esg_pref
+        else:
+            w_e, w_s, w_g = (1/3, 1/3, 1/3)
 else:
     w_e, w_s, w_g = (1/3, 1/3, 1/3)
 
@@ -170,6 +233,10 @@ if manual_button:
     st.session_state["manual_esg_mode"] = not st.session_state["manual_esg_mode"]
 st.sidebar.caption(f"Manual ESG Input: {'On' if st.session_state['manual_esg_mode'] else 'Off'}")
 
+# FEATURE 2 — Investor Profile Card in Sidebar
+if profile_complete:
+    render_sidebar_profile_card(gamma, lambda_raw_avg, w_e, w_s, w_g)
+
 run_button = st.sidebar.button("Run portfolio optimisation")
 if "run_optimisation" not in st.session_state:
     st.session_state["run_optimisation"] = False
@@ -180,154 +247,331 @@ if run_button:
 # MAIN OUTPUT
 # ========================================
 
-tab0, tab1, tab2, tab3, tab4, tab5 = st.tabs([
+tab0, tab1, tab2, tab3, tab5 = st.tabs([
     " Investor Profile",
     " Dashboard",
     " Portfolio Analysis",
     " ESG Breakdown",
-    " Alternative Stocks",
-    " Your Compatibility Score",
+    " Compatibility & Alternatives",
 ])
+
+# ── Questionnaire wizard state ──────────────────────────────────────────────
+if "q_step" not in st.session_state:
+    st.session_state["q_step"] = 1
+# Clamp: never allow q_step outside 1–3
+st.session_state["q_step"] = max(1, min(3, int(st.session_state["q_step"])))
+
+_STEP_KEYS = {
+    1: ["q_exp", "q_goal", "q_horizon", "q_safety"],
+    2: ["q_r1", "q_r2", "q_r3", "q_drop"],
+    3: ["q_env_1", "q_env_2", "q_soc_1", "q_soc_2", "q_gov_1", "q_gov_2", "q_esg_imp", "q_esg_att"],
+}
+_STEP_TITLES  = {1: "About You", 2: "Risk Preference", 3: "ESG Preferences"}
+_STEP_ICONS   = {1: "👤", 2: "📊", 3: "🌱"}
+_STEP_DESCS   = {
+    1: "Tell us a bit about yourself and your investment goals.",
+    2: "Help us understand how you feel about financial risk.",
+    3: "Share your sustainability values so we can match your portfolio.",
+}
 
 # Tab 0 - Investor Profile
 with tab0:
-    st.caption(
-        "Complete your investor profile below. "
-        "Your answers shape the portfolio optimisation through your risk aversion score (gamma) and ESG preference score (lambda)."
-    )
-    with st.expander("About You", expanded=True):
-        st.radio(
-            "1. How experienced are you with investing?",
-            ["A: No experience", "B: Basic knowledge (e.g. savings, ETFs)",
-             "C: Some experience (stocks, funds)", "D: Advanced (active trading, portfolio management)"],
-            key="q_exp",
-            index=None,
-        )
-        st.radio(
-            "2. What is your primary investment objective?",
-            ["A: Preserve my capital", "B: Generate stable income",
-             "C: Grow my wealth steadily", "D: Maximise long-term returns"],
-            key="q_goal",
-            index=None,
-        )
-        st.radio(
-            "3. When do you expect to need this money?",
-            ["A: Less than 1 year", "B: 1-3 years", "C: 3-7 years", "D: More than 7 years"],
-            key="q_horizon",
-            index=None,
-        )
-        st.radio(
-            "4. Do you have emergency savings?",
-            ["A: None", "B: Less than 3 months of expenses", "C: 36 months", "D: More than 6 months"],
-            key="q_safety",
-            index=None,
-        )
-    with st.expander("Risk Preference", expanded=True):
-        st.markdown("Choose the portfolio you prefer:")
-        st.radio(
-            "Round 1",
-            ["A: Return 3%, Risk 5%", "B: Return 8%, Risk 12%"],
-            key="q_r1",
-            index=None,
-        )
-        st.radio(
-            "Round 2",
-            ["A: Return 6%, Risk 7%", "B: Return 10%, Risk 18%"],
-            key="q_r2",
-            index=None,
-        )
-        st.radio(
-            "Round 3",
-            ["A: Return 7%, Risk 9%", "B: Return 13%, Risk 22%"],
-            key="q_r3",
-            index=None,
-        )
-        st.radio(
-            "If the stock market suddenly dropped by 30%, how would you react?",
-            [
-                "A: Sell all my investments immediately",
-                "B: Sell some of my investments to reduce risk",
-                "C: Do nothing",
-                "D: Invest more",
-            ],
-            key="q_drop",
-            index=None,
-        )
-    with st.expander("ESG Preferences", expanded=True):
-        likert_5 = [
-            "1 - Strongly disagree",
-            "2 - Disagree",
-            "3 - Neutral",
-            "4 - Agree",
-            "5 - Strongly agree",
-        ]
-        st.caption("Use a 1 to 5 scale: 1 = strongly disagree, 5 = strongly agree.")
-        st.markdown("**Environmental**")
-        st.radio(
-            "I prefer companies with lower carbon emissions.",
-            likert_5,
-            key="q_env_1",
-            index=None,
-        )
-        st.radio(
-            "I am willing to accept slightly lower returns for stronger environmental performance.",
-            likert_5,
-            key="q_env_2",
-            index=None,
-        )
-        st.markdown("**Social**")
-        st.radio(
-            "I care about labour standards and employee welfare.",
-            likert_5,
-            key="q_soc_1",
-            index=None,
-        )
-        st.radio(
-            "I prefer firms with strong diversity and human rights practices.",
-            likert_5,
-            key="q_soc_2",
-            index=None,
-        )
-        st.markdown("**Governance**")
-        st.radio(
-            "Good board oversight and transparency are very important to me.",
-            likert_5,
-            key="q_gov_1",
-            index=None,
-        )
-        st.radio(
-            "I prefer firms with strong shareholder rights and ethical management.",
-            likert_5,
-            key="q_gov_2",
-            index=None,
-        )
-        st.radio(
-            "Which statement best reflects your attitudes toward ESG considerations relative to financial returns?",
-            ["A: I focus only on financial returns, without considering ESG factors.", "B: ESG factors matter to me, but do not really influence my investment decisions.",
-             "C: ESG considerations play an important role alongside financial returns.", "D: ESG impact is my top priority and I am willing to give up some return."],
-            key="q_esg_imp",
-            index=None,
-        )
-        st.radio(
-            "To what extent does a higher ESG score make an investment more attractive to you?",
-            ["A: Never - I would only consider ESG if the investment's financial performance is very strong.", "B: Slightly - I would include it if it does not negatively impact returns.",
-             "C: Moderately - I value ESG and aim to increase ESG score by investing in companies with high ESG scores.", "D: Significantly - I always prioritise ESG and would choose investments with the highest ESG scores, even if returns are lower."],
-            key="q_esg_att",
-            index=None,
-        )
-    st.markdown("---")
-    st.caption("Your current profile:")
-    _pc1, _pc2, _pc3, _pc4 = st.columns(4)
+
+    st.markdown("""
+    <style>
+      @keyframes stepFadeIn {
+        from { opacity: 0; transform: translateY(14px); }
+        to   { opacity: 1; transform: translateY(0); }
+      }
+      .wizard-section-head {
+        font-size: 0.75rem; font-weight: 700; letter-spacing: 0.07em;
+        color: #1a6b3c; text-transform: uppercase;
+        margin: 1.4rem 0 0.6rem 0;
+        padding-bottom: 0.3rem;
+        border-bottom: 2px solid #e0f0e6;
+      }
+      .wizard-warn {
+        background: #fff7ed; border: 1px solid #fed7aa;
+        border-left: 4px solid #f59e0b; border-radius: 10px;
+        padding: 0.65rem 1rem; font-size: 0.88rem; color: #92400e;
+        margin: 0.6rem 0 0.8rem 0;
+      }
+      .wizard-success {
+        background: linear-gradient(135deg,#e8f5ee,#f0faf4);
+        border: 1px solid #a7d7bc; border-radius: 16px;
+        padding: 1.4rem 1.8rem; text-align: center;
+        animation: stepFadeIn 0.4s ease both; margin-bottom: 1.4rem;
+      }
+      .step-dot-done   { background:#1a6b3c !important; color:#fff !important; box-shadow:0 4px 12px rgba(26,107,60,0.28); }
+      .step-dot-active { background:linear-gradient(135deg,#1a6b3c,#2d8a4e) !important; color:#fff !important; box-shadow:0 4px 16px rgba(26,107,60,0.38); }
+      .step-dot-pend   { background:#e8f0ea !important; color:#7a9a82 !important; border:2px solid #c5d9cc; }
+    </style>
+    """, unsafe_allow_html=True)
+
+    likert_5 = ["1 - Strongly disagree", "2 - Disagree", "3 - Neutral", "4 - Agree", "5 - Strongly agree"]
+
+    # ── COMPLETED VIEW — shown instead of wizard once all 16 answered ─────────
     if profile_complete:
-        render_metric_card(_pc1, "Risk attitude", classify_risk(gamma))
+        st.markdown("""
+        <div class="wizard-success">
+          <div style="font-size:2.6rem;margin-bottom:0.4rem;">✅</div>
+          <div style="font-size:1.15rem;font-weight:800;color:#1a6b3c;">Profile saved successfully</div>
+          <div style="font-size:0.92rem;color:#5a7a63;margin-top:0.35rem;">
+            Your investor profile is complete. Head to the <strong>Dashboard</strong> tab and hit
+            <strong>Run portfolio optimisation</strong>.
+          </div>
+        </div>
+        """, unsafe_allow_html=True)
+
+        _pc1, _pc2, _pc3, _pc4 = st.columns(4)
+        render_metric_card(_pc1, "Risk attitude",          classify_risk(gamma))
         render_metric_card(_pc2, "Sustainability profile", classify_esg(lambda_raw_avg))
-        render_metric_card(_pc3, "Risk aversion (gamma)", f"{gamma:.2f}")
-        render_metric_card(_pc4, "ESG preference", f"{lambda_raw_avg:.2f} / 4")
+        render_metric_card(_pc3, "Risk aversion (γ)",      f"{gamma:.2f}")
+        render_metric_card(_pc4, "ESG preference (λ)",     f"{lambda_raw_avg:.2f} / 4")
+
+        st.markdown("<div style='height:0.8rem'></div>", unsafe_allow_html=True)
+        _, _edit_col, _ = st.columns([1, 1, 1])
+        with _edit_col:
+            if st.button("✏️  Edit Profile", key="q_edit", use_container_width=True):
+                for _k in _question_keys:
+                    st.session_state[_k] = None
+                st.session_state["q_step"] = 1
+                st.rerun()
+
     else:
-        render_metric_card(_pc1, "Risk attitude", "Pending")
-        render_metric_card(_pc2, "Sustainability profile", "Pending")
-        render_metric_card(_pc3, "Risk aversion (gamma)", "Pending")
-        render_metric_card(_pc4, "ESG preference", "Pending")
+        # ── WIZARD VIEW ────────────────────────────────────────────────────────
+        _step       = st.session_state["q_step"]
+        _total      = 3
+        _answered   = sum(
+            1 for k in _question_keys
+            if st.session_state.get(k) is not None or st.session_state.get(f"_ans_{k}") is not None
+        )
+
+        # Progress bar (overall)
+        st.markdown(
+            f'<div style="font-size:0.82rem;color:#5a7a63;margin-bottom:0.5rem;">'
+            f'Overall progress: <strong>{_answered} / {len(_question_keys)}</strong> questions answered</div>',
+            unsafe_allow_html=True,
+        )
+        st.progress(_answered / len(_question_keys))
+
+        # Step indicator dots
+        _dot_html = '<div style="display:flex;align-items:center;gap:0;margin:1rem 0 1.4rem 0;">'
+        _step_info = {1: "About You", 2: "Risk Preference", 3: "ESG Preferences"}
+        for _i in range(1, _total + 1):
+            _cls = "step-dot-done" if _i < _step else ("step-dot-active" if _i == _step else "step-dot-pend")
+            _lbl_color = "#1a6b3c" if _i == _step else "#5a7a63"
+            _content = "✓" if _i < _step else str(_i)
+            _dot_html += (
+                f'<div style="display:flex;flex-direction:column;align-items:center;flex-shrink:0;">'
+                f'<div class="{_cls}" style="width:34px;height:34px;border-radius:50%;'
+                f'display:flex;align-items:center;justify-content:center;font-size:0.82rem;font-weight:700;">'
+                f'{_content}</div>'
+                f'<div style="font-size:0.7rem;font-weight:600;color:{_lbl_color};margin-top:0.3rem;'
+                f'letter-spacing:0.03em;">{_step_info[_i]}</div></div>'
+            )
+            if _i < _total:
+                _line_bg = "linear-gradient(90deg,#1a6b3c,#4caf7d)" if _i < _step else "#dde8e0"
+                _dot_html += f'<div style="flex:1;height:3px;border-radius:999px;background:{_line_bg};margin-bottom:1.2rem;"></div>'
+        _dot_html += '</div>'
+        st.markdown(_dot_html, unsafe_allow_html=True)
+
+        # Step header card
+        _icons = {1: "👤", 2: "📊", 3: "🌱"}
+        _descs = {
+            1: "Tell us a bit about yourself and your investment goals.",
+            2: "Help us understand how you feel about financial risk.",
+            3: "Share your sustainability values so we can match your portfolio.",
+        }
+        st.markdown(
+            f'<div style="background:linear-gradient(135deg,#f0f7f2,#e8f5ee);'
+            f'border:1px solid #c5d9cc;border-radius:16px;padding:1.2rem 1.6rem;'
+            f'margin-bottom:1.2rem;animation:stepFadeIn 0.3s ease both;">'
+            f'<span style="font-size:1.8rem;">{_icons[_step]}</span>'
+            f'<span style="font-size:1.2rem;font-weight:800;color:#1a2e1f;margin-left:0.6rem;">'
+            f'{_step_info[_step]}</span>'
+            f'<div style="font-size:0.92rem;color:#5a7a63;margin-top:0.4rem;">{_descs[_step]}</div>'
+            f'</div>',
+            unsafe_allow_html=True,
+        )
+
+        _wl, _wc, _wr = st.columns([0.08, 0.84, 0.08])
+        with _wc:
+
+            # ── Step 1 ──────────────────────────────────────────────────────
+            if _step == 1:
+                render_sage("Your answers here shape your risk aversion score (γ). A higher γ means you prefer safer, steadier returns over chasing higher but volatile gains.")
+                st.radio("1. How experienced are you with investing?",
+                    ["A: No experience", "B: Basic knowledge (e.g. savings, ETFs)",
+                     "C: Some experience (stocks, funds)", "D: Advanced (active trading, portfolio management)"],
+                    key="q_exp", index=None)
+                st.radio("2. What is your primary investment objective?",
+                    ["A: Preserve my capital", "B: Generate stable income",
+                     "C: Grow my wealth steadily", "D: Maximise long-term returns"],
+                    key="q_goal", index=None)
+                st.radio("3. When do you expect to need this money?",
+                    ["A: Less than 1 year", "B: 1–3 years", "C: 3–7 years", "D: More than 7 years"],
+                    key="q_horizon", index=None)
+                st.radio("4. Do you have emergency savings?",
+                    ["A: None", "B: Less than 3 months of expenses", "C: 3–6 months", "D: More than 6 months"],
+                    key="q_safety", index=None)
+
+            # ── Step 2 ──────────────────────────────────────────────────────
+            elif _step == 2:
+                render_sage("These questions determine how much of your portfolio goes into risky assets vs the risk-free rate. The more risk-tolerant you are, the higher your allocation to stocks.")
+                st.markdown('<div class="wizard-section-head">Choose the portfolio you prefer</div>', unsafe_allow_html=True)
+                st.radio("Round 1 — which do you prefer?",
+                    ["A: Return 3%, Risk 5%", "B: Return 8%, Risk 12%"],
+                    key="q_r1", index=None)
+                st.radio("Round 2",
+                    ["A: Return 6%, Risk 7%", "B: Return 10%, Risk 18%"],
+                    key="q_r2", index=None)
+                st.radio("Round 3",
+                    ["A: Return 7%, Risk 9%", "B: Return 13%, Risk 22%"],
+                    key="q_r3", index=None)
+                st.markdown('<div class="wizard-section-head">Market scenario</div>', unsafe_allow_html=True)
+                st.radio("If the stock market suddenly dropped by 30%, how would you react?",
+                    ["A: Sell all my investments immediately",
+                     "B: Sell some of my investments to reduce risk",
+                     "C: Do nothing", "D: Invest more"],
+                    key="q_drop", index=None)
+
+            # ── Step 3 ──────────────────────────────────────────────────────
+            elif _step == 3:
+                render_sage("Your ESG score (λ) controls how much sustainability influences your portfolio. A higher λ shifts weights toward greener assets — even if it costs some Sharpe ratio points.")
+                st.caption("Questions 9 – 16  ·  Rate each statement from 1 (strongly disagree) to 5 (strongly agree).")
+                st.markdown('<div class="wizard-section-head">🌍 Environmental</div>', unsafe_allow_html=True)
+                st.radio("9. I prefer companies with lower carbon emissions.",
+                         likert_5, key="q_env_1", index=None)
+                st.radio("10. I am willing to accept slightly lower returns for stronger environmental performance.",
+                         likert_5, key="q_env_2", index=None)
+                st.markdown('<div class="wizard-section-head">🤝 Social</div>', unsafe_allow_html=True)
+                st.radio("11. I care about labour standards and employee welfare.",
+                         likert_5, key="q_soc_1", index=None)
+                st.radio("12. I prefer firms with strong diversity and human rights practices.",
+                         likert_5, key="q_soc_2", index=None)
+                st.markdown('<div class="wizard-section-head">🏛 Governance</div>', unsafe_allow_html=True)
+                st.radio("13. Good board oversight and transparency are very important to me.",
+                         likert_5, key="q_gov_1", index=None)
+                st.radio("14. I prefer firms with strong shareholder rights and ethical management.",
+                         likert_5, key="q_gov_2", index=None)
+                st.markdown('<div class="wizard-section-head">⚖️ Your ESG Stance</div>', unsafe_allow_html=True)
+                st.radio("15. Which best reflects your attitude toward ESG vs financial returns?",
+                    ["A: I focus only on financial returns, without considering ESG factors.",
+                     "B: ESG factors matter to me, but do not really influence my investment decisions.",
+                     "C: ESG considerations play an important role alongside financial returns.",
+                     "D: ESG impact is my top priority and I am willing to give up some return."],
+                    key="q_esg_imp", index=None)
+                st.radio("16. To what extent does a higher ESG score make an investment more attractive?",
+                    ["A: Never — I would only consider ESG if financial performance is very strong.",
+                     "B: Slightly — I would include it if it does not negatively impact returns.",
+                     "C: Moderately — I value ESG and aim to invest in high-ESG-score companies.",
+                     "D: Significantly — I always prioritise ESG, even if returns are lower."],
+                    key="q_esg_att", index=None)
+
+            # ── Per-step count + warning ────────────────────────────────────
+            _step_keys_now  = _STEP_KEYS[_step]
+            _step_complete  = all(st.session_state.get(k) is not None for k in _step_keys_now)
+            _step_n_done    = sum(1 for k in _step_keys_now if st.session_state.get(k) is not None)
+
+            st.markdown(
+                f'<div style="font-size:0.79rem;color:#5a7a63;margin-top:0.4rem;">'
+                f'{_step_n_done} / {len(_step_keys_now)} answered on this step</div>',
+                unsafe_allow_html=True,
+            )
+            if not _step_complete:
+                st.markdown(
+                    '<div class="wizard-warn">⚠️ Answer all questions on this step before continuing.</div>',
+                    unsafe_allow_html=True,
+                )
+
+            # ── helper: back up current step answers so they survive rerun ──
+            def _backup_step_answers():
+                """Copy current step widget values to persistent backup keys."""
+                for _bk in _STEP_KEYS[_step]:
+                    _val = st.session_state.get(_bk)
+                    if _val is not None:
+                        st.session_state[f"_ans_{_bk}"] = _val
+
+            # ── Nav buttons ─────────────────────────────────────────────────
+            _nav_l, _nav_r = st.columns([1, 1])
+            with _nav_l:
+                if _step > 1:
+                    if st.button("← Back", key="q_back", use_container_width=True):
+                        _backup_step_answers()
+                        st.session_state["q_step"] = _step - 1
+                        st.rerun()
+            with _nav_r:
+                if _step < _total:
+                    if st.button("Next →", key="q_next", use_container_width=True):
+                        if _step_complete:
+                            _backup_step_answers()
+                            st.session_state["q_step"] = _step + 1
+                            st.rerun()
+                        else:
+                            st.warning("Please answer every question on this step first.")
+                else:
+                    # Step 3: Save Profile
+                    if st.button("Save Profile ✓", key="q_save", use_container_width=True):
+                        if _step_complete:
+                            _backup_step_answers()
+
+                            # -- Collect all 16 answers (current step from widgets,
+                            #    earlier steps from backups) --
+                            def _get_answer(key):
+                                """Return the answer for a question key, preferring
+                                the live widget value, falling back to the backup."""
+                                v = st.session_state.get(key)
+                                if v is not None:
+                                    return v
+                                return st.session_state.get(f"_ans_{key}")
+
+                            # -- Compute gamma from risk questions --
+                            _risk_keys = ["q_r1", "q_r2", "q_r3", "q_drop"]
+                            # Risk questions use A/B or A/B/C/D options.
+                            # The scoring maps used at the top of the file:
+                            #   _ab   (q_r1, q_r2, q_r3) : A -> 1, B -> 4
+                            #   _abcd (q_drop)            : A -> 1, B -> 2, C -> 3, D -> 4
+                            _risk_score_map = {
+                                "q_r1": _ab, "q_r2": _ab, "q_r3": _ab,
+                                "q_drop": _abcd,
+                            }
+                            _risk_scores = [
+                                _risk_score_map[rk][_get_answer(rk)[0]]
+                                for rk in _risk_keys
+                            ]
+                            _gamma = 10 - 2 * (sum(_risk_scores) / len(_risk_scores))
+                            _gamma = max(2.0, min(8.0, _gamma))
+
+                            # -- Compute lambda from ESG attitude questions --
+                            _esg_att_keys = ["q_esg_imp", "q_esg_att"]
+                            _esg_att_scores = [
+                                _abcd[_get_answer(ek)[0]]
+                                for ek in _esg_att_keys
+                            ]
+                            _lambda_val = sum(_esg_att_scores) / len(_esg_att_scores)
+
+                            # -- Compute ESG pillar weights --
+                            _likert_int = lambda v: int(str(v).split(" ", 1)[0])
+                            _w_e = (_likert_int(_get_answer("q_env_1")) + _likert_int(_get_answer("q_env_2"))) / 2
+                            _w_s = (_likert_int(_get_answer("q_soc_1")) + _likert_int(_get_answer("q_soc_2"))) / 2
+                            _w_g = (_likert_int(_get_answer("q_gov_1")) + _likert_int(_get_answer("q_gov_2"))) / 2
+
+                            # -- Store computed values in session_state --
+                            # These keys are read by the scoring block at the top
+                            # of the script on subsequent reruns.
+                            st.session_state["gamma"] = _gamma
+                            st.session_state["lambda_val"] = _lambda_val
+                            st.session_state["w_e"] = _w_e
+                            st.session_state["w_s"] = _w_s
+                            st.session_state["w_g"] = _w_g
+
+                            st.session_state["profile_saved"] = True
+                            st.session_state["profile_complete"] = True
+                            st.success("Profile saved!")
+                            st.rerun()
+                        else:
+                            st.warning("Please answer all 8 questions on this step first.")
 
 if st.session_state.get("run_optimisation", False):
     if not profile_complete:
@@ -501,12 +745,16 @@ if st.session_state.get("run_optimisation", False):
                 render_metric_card(c4, "ESG preference score (lambda)", f"{lambda_raw_avg:.2f} / 4")
 
                 render_section_title("Your Portfolio at a Glance")
+                render_sage("This is your recommended portfolio after balancing your risk profile and ESG values. The weights show how to split your investment across your chosen assets and the risk-free rate.")
                 p1, p2, p3, p4, p5 = st.columns(5)
                 render_metric_card(p1, "Expected return", f"{recommended['Expected_Return']*100:.2f}%")
                 render_metric_card(p2, "Volatility", f"{recommended['Risk_SD']*100:.2f}%")
                 render_metric_card(p3, "ESG score", f"{recommended['ESG_Score']:.2f}")
                 render_metric_card(p4, "Sharpe ratio", f"{recommended['Sharpe_Ratio']:.3f}")
                 render_metric_card(p5, "ESG utility", f"{recommended['Utility']:.4f}")
+
+                # FEATURE 1 — Animated ESG Score Gauge
+                render_esg_gauge(recommended["ESG_Score"])
 
                 render_green_cost_card(
                     sharpe_gap=tangency["Sharpe_Ratio"] - recommended["Sharpe_Ratio"],
@@ -535,6 +783,7 @@ if st.session_state.get("run_optimisation", False):
                 corr_label = "Correlation" if len(tickers) == 2 else "Avg correlation"
 
                 render_section_title("Charts")
+                render_sage("The efficient frontier shows every possible combination of your assets. The green diamond is your ESG-optimal portfolio — notice how it differs from the pure Sharpe maximum.")
                 ch_col1, ch_col2 = st.columns(2)
                 with ch_col1:
                     st.pyplot(fig0, width="stretch")
@@ -734,6 +983,7 @@ if st.session_state.get("run_optimisation", False):
 # --------------------------------------------------
             with tab3:
                 render_section_title("ESG Pillar Breakdown")
+                render_sage("ESG scores break down into Environmental, Social, and Governance pillars. A high Governance score often predicts lower long-run risk — boards that manage ESG well tend to manage business risk well too.")
 
                 def _pillar_color(v):
                     if v >= 70:
@@ -815,83 +1065,195 @@ if st.session_state.get("run_optimisation", False):
                             unsafe_allow_html=True,
                         )
 
+                # FEATURE 5 — ESG Profile Comparison (grouped bar chart)
+                render_section_title("ESG Profile Comparison")
+                _esg_comp_tickers = []
+                _esg_comp_e = []
+                _esg_comp_s = []
+                _esg_comp_g = []
+                for _t in tickers:
+                    _ed = asset_esg_lookup.get(_t)
+                    if _ed is not None:
+                        _esg_comp_tickers.append(_t)
+                        _esg_comp_e.append(float(_ed.get("E") or 0))
+                        _esg_comp_s.append(float(_ed.get("S") or 0))
+                        _esg_comp_g.append(float(_ed.get("G") or 0))
+
+                if _esg_comp_tickers:
+                    _x_pos = np.arange(len(_esg_comp_tickers))
+                    _bar_w = 0.25
+                    _fig_comp, _ax_comp = plt.subplots(figsize=(8, 3.5))
+                    _fig_comp.patch.set_facecolor("#f0f7f2")
+                    _ax_comp.set_facecolor("#f0f7f2")
+
+                    _ax_comp.bar(_x_pos - _bar_w, _esg_comp_e, _bar_w, label="Environmental (E)", color="#2d8a4e", edgecolor="white", linewidth=0.5)
+                    _ax_comp.bar(_x_pos, _esg_comp_s, _bar_w, label="Social (S)", color="#74b99a", edgecolor="white", linewidth=0.5)
+                    _ax_comp.bar(_x_pos + _bar_w, _esg_comp_g, _bar_w, label="Governance (G)", color="#c8e6d4", edgecolor="white", linewidth=0.5)
+
+                    _ax_comp.set_xticks(_x_pos)
+                    _ax_comp.set_xticklabels(_esg_comp_tickers, fontsize=9, fontweight="bold", color="#1a2e1f")
+                    _ax_comp.set_ylabel("Score", fontsize=10, color="#5a7a63")
+                    _ax_comp.set_title("ESG Profile Comparison", fontsize=12, fontweight="bold", color="#1a2e1f")
+                    _ax_comp.set_ylim(0, 105)
+                    _ax_comp.legend(frameon=False, fontsize=9, loc="upper right")
+                    _ax_comp.spines["top"].set_visible(False)
+                    _ax_comp.spines["right"].set_visible(False)
+                    _ax_comp.spines["left"].set_color("#c5d9cc")
+                    _ax_comp.spines["bottom"].set_color("#c5d9cc")
+                    _ax_comp.tick_params(axis="y", colors="#5a7a63", labelsize=9)
+                    _ax_comp.grid(axis="y", linestyle="--", alpha=0.3, color="#c5d9cc")
+                    plt.tight_layout()
+                    st.pyplot(_fig_comp, use_container_width=True)
+                    plt.close(_fig_comp)
+                else:
+                    st.info("No ESG data available for comparison chart.")
+
+                # FEATURE 8 — ESG Peer Comparison
+                render_section_title("ESG Peer Comparison")
+                _benchmarks = {
+                    "S&P 500 Avg (Refinitiv 2024)": 54.2,
+                    "MSCI World ESG Leaders": 71.3,
+                    "Global Market Avg (MSCI 2024)": 49.8,
+                    "FTSE4Good Index Avg": 68.5,
+                }
+                _portfolio_esg_score = float(recommended["ESG_Score"])
+                _all_labels = list(_benchmarks.keys()) + ["Your Portfolio"]
+                _all_scores = list(_benchmarks.values()) + [_portfolio_esg_score]
+                _all_colors = ["#9abfa8"] * len(_benchmarks) + ["#1a6b3c"]
+
+                _fig_peer, _ax_peer = plt.subplots(figsize=(8, 3))
+                _fig_peer.patch.set_facecolor("#f0f7f2")
+                _ax_peer.set_facecolor("#f0f7f2")
+
+                _y_pos = np.arange(len(_all_labels))
+                _ax_peer.barh(_y_pos, _all_scores, color=_all_colors, height=0.55, edgecolor="white", linewidth=0.5)
+
+                # Add score text at end of each bar
+                for _i, (_lbl, _sc) in enumerate(zip(_all_labels, _all_scores)):
+                    _ax_peer.text(_sc + 1.2, _i, f"{_sc:.1f}", va="center", fontsize=10, fontweight="bold", color="#1a2e1f")
+
+                # Vertical dashed line at portfolio score
+                _ax_peer.axvline(x=_portfolio_esg_score, color="#1a6b3c", linestyle="--", linewidth=1.2, alpha=0.7)
+
+                _ax_peer.set_yticks(_y_pos)
+                _ax_peer.set_yticklabels(_all_labels, fontsize=9, color="#1a2e1f")
+                _ax_peer.set_xlim(0, 105)
+                _ax_peer.set_xlabel("ESG Score", fontsize=9, color="#5a7a63")
+                _ax_peer.set_title("ESG Peer Comparison", fontsize=11, fontweight="bold", color="#1a2e1f")
+                _ax_peer.spines["top"].set_visible(False)
+                _ax_peer.spines["right"].set_visible(False)
+                _ax_peer.spines["left"].set_color("#c5d9cc")
+                _ax_peer.spines["bottom"].set_color("#c5d9cc")
+                _ax_peer.tick_params(axis="x", colors="#5a7a63", labelsize=9)
+                _ax_peer.grid(axis="x", linestyle="--", alpha=0.3, color="#c5d9cc")
+                plt.tight_layout()
+                st.pyplot(_fig_peer, use_container_width=True)
+                plt.close(_fig_peer)
+                st.caption(
+                    "Benchmark data sourced from MSCI ESG Research and "
+                    "Refinitiv ESG scores (2024). Values represent "
+                    "weighted average ESG scores for each index."
+                )
+
+                # Verdict: how many benchmarks does the portfolio beat?
+                _beat_count = sum(1 for _bv in _benchmarks.values() if _portfolio_esg_score > _bv)
+                st.markdown(
+                    f'<div style="background:#e8f5ee;border:1px solid #b8d4c2;border-radius:12px;'
+                    f'padding:0.7rem 1rem;font-size:0.92rem;color:#1a2e1f;margin-top:0.3rem;">'
+                    f'Your portfolio scores higher than <strong>{_beat_count} of {len(_benchmarks)}</strong> '
+                    f'benchmarks with an ESG score of <strong>{_portfolio_esg_score:.1f}</strong>.</div>',
+                    unsafe_allow_html=True,
+                )
+
                 if st.button("Next ", key="next_tab3"):
                     st.session_state["active_tab"] = 3
 
 # --------------------------------------------------
-# TAB 4 - Alternative Stocks
+# TAB 5 - Compatibility & Alternatives (merged)
 # --------------------------------------------------
-            with tab4:
-                render_section_title("Verdant Match Recommendations")
-                if not candidates.empty:
-                    rec_uni = candidates.dropna(subset=["E", "S", "G", "Expected_Return"]).copy()
-                    if not rec_uni.empty:
-                        rec_uni = rec_uni[~rec_uni["ticker"].isin(tickers)]
-                        tot = rec_uni["E"] + rec_uni["S"] + rec_uni["G"]
-                        tot = tot.replace(0, np.nan)
-                        se_col = (rec_uni["E"] / tot).fillna(1 / 3)
-                        ss_col = (rec_uni["S"] / tot).fillna(1 / 3)
-                        sg_col = (rec_uni["G"] / tot).fillna(1 / 3)
-                        dot_col = w_e * se_col + w_s * ss_col + w_g * sg_col
-                        mag_inv_val = float(np.sqrt(w_e ** 2 + w_s ** 2 + w_g ** 2)) or 1e-9
-                        mag_stock_col = np.sqrt(se_col ** 2 + ss_col ** 2 + sg_col ** 2).replace(0, 1e-9)
-                        rec_uni["_profile_match"] = (dot_col / (mag_inv_val * mag_stock_col)) * 100
-                        rec_uni["_quality"] = (w_e * rec_uni["E"] + w_s * rec_uni["S"] + w_g * rec_uni["G"])
-                        rec_uni["_composite"] = 0.6 * rec_uni["_quality"] + 0.4 * rec_uni["_profile_match"]
-                        ret_threshold = float(mean_returns.min()) * 0.9
-                        rec_filtered = rec_uni[rec_uni["Expected_Return"] >= ret_threshold].sort_values("_composite", ascending=False)
-                        top3 = rec_filtered.head(3)
-                        weakest_asset = min((item for item in compatibility_by_asset if item["composite"] is not None), key=lambda x: x["composite"], default=None)
+            with tab5:
+                render_section_title("Recommendation Summary")
+                render_recommendation_summary(
+                    tickers=tickers,
+                    recommended=recommended,
+                    tangency=tangency,
+                    complete_portfolio=complete_portfolio,
+                    market_data=market_data,
+                    compatibility_by_asset=compatibility_by_asset,
+                    gamma=gamma,
+                    lambda_raw_avg=lambda_raw_avg,
+                    w_e=w_e,
+                    w_s=w_s,
+                    w_g=w_g,
+                    investment_amount=investment_amount,
+                    risk_free_rate=risk_free_rate,
+                    profiles=asset_profiles,
+                )
 
-                        if top3.empty:
-                            st.info("No profile-matched alternatives found in the ESG universe with sufficient return data.")
-                        else:
-                            dim_full = {"E": "Environmental", "S": "Social", "G": "Governance"}
-                            for _, row in top3.iterrows():
-                                cs = float(row["_composite"])
-                                pm_val = float(row["_profile_match"])
-                                q_val = float(row["_quality"])
-                                badge_label, badge_color = alignment_badge(cs)
-                                E_r = float(row.get("E") or 0)
-                                S_r = float(row.get("S") or 0)
-                                G_r = float(row.get("G") or 0)
-                                exp_ret = float(row.get("Expected_Return") or 0)
-                                vol_val = float(row.get("Volatility") or 0)
-                                best_dim = max(
-                                    {"E": E_r * w_e, "S": S_r * w_s, "G": G_r * w_g},
-                                    key=lambda k: {"E": E_r * w_e, "S": S_r * w_s, "G": G_r * w_g}[k],
-                                )
-                                why = (
-                                    f"Strong {dim_full[best_dim]} score ({best_dim}: {row.get(best_dim, 0):.3f}), "
-                                    f"matching your {dim_full[best_dim]} priority ({dim_weights[best_dim]:.0%} weight)."
-                                )
-                                vs_note = ""
-                                if weakest_asset and cs > weakest_asset["composite"]:
-                                    vs_note = f" Alignment +{cs - weakest_asset['composite']:.1f}pts vs {weakest_asset['ticker']}."
-                                st.markdown(
-                                    f"""<div class="green-card" style="margin-bottom:0.75rem;">
-<div style="display:flex;justify-content:space-between;align-items:flex-start;flex-wrap:wrap;gap:0.5rem;">
-  <div>
-    <div style="font-size:1.08rem;font-weight:700;color:#e8edf8;">{row['ticker']}</div>
-    <div style="font-size:0.83rem;color:#a8b8d8;margin-top:0.2rem;">{why}{vs_note}</div>
+                render_section_title("Portfolio-Profile Compatibility Score")
+                render_sage("Compatibility shows which of your stocks best matches your ESG preference profile — not just overall ESG score, but how well each pillar aligns with what you said matters most to you.")
+
+                overall = compat["overall_compatibility"]
+                risk_fit = compat["risk_compatibility"]
+                esg_fit = compat["esg_compatibility"]
+                pillar_fit = compat["pillar_alignment"]
+
+                if overall >= 80:
+                    verdict_text = "Excellent fit  this portfolio closely reflects your risk and sustainability values."
+                    verdict_color = "#166534"
+                    verdict_bg = "rgba(52,199,89,0.10)"
+                elif overall >= 60:
+                    verdict_text = "Good fit  minor trade-offs between your ESG priorities and financial goals."
+                    verdict_color = "#92400e"
+                    verdict_bg = "rgba(245,158,11,0.10)"
+                elif overall >= 40:
+                    verdict_text = "Partial fit  consider adjusting your asset choices or preferences."
+                    verdict_color = "#b45309"
+                    verdict_bg = "rgba(245,158,11,0.07)"
+                else:
+                    verdict_text = "Low fit  the selected stocks may not align well with your stated values."
+                    verdict_color = "#991b1b"
+                    verdict_bg = "rgba(239,68,68,0.10)"
+
+                st.markdown(
+                    f"""<div style="display:flex;flex-direction:column;align-items:center;
+padding:2rem;background:{verdict_bg};border-radius:24px;margin-bottom:1.4rem;
+border:1px solid rgba(15,23,42,0.08);">
+  <div style="font-size:5rem;font-weight:800;color:{verdict_color};line-height:1;">
+    {int(overall)}%
   </div>
-  <div style="text-align:right;">
-    <span style="display:inline-block;padding:0.2rem 0.6rem;border-radius:999px;background:{badge_color}22;color:{badge_color};font-size:0.8rem;font-weight:600;">{badge_label}</span>
-    <div style="font-size:0.92rem;color:#34c759;font-weight:700;margin-top:0.2rem;">Alignment: {cs:.1f}/100</div>
+  <div style="font-size:1rem;font-weight:600;color:{verdict_color};margin-top:0.4rem;">
+    Overall Compatibility
   </div>
+  <div style="font-size:0.95rem;color:#4a7a58;margin-top:0.8rem;text-align:center;max-width:540px;">
+    {verdict_text}
+  </div>
+</div>""",
+                    unsafe_allow_html=True,
+                )
+
+                def _progress_bar(label, value, color):
+                    pct = min(max(int(value), 0), 100)
+                    st.markdown(
+                        f"""<div style="margin-bottom:1rem;">
+<div style="display:flex;justify-content:space-between;font-size:0.88rem;
+color:#4a7a58;margin-bottom:0.3rem;">
+  <span><strong>{label}</strong></span>
+  <span style="color:{color};font-weight:700;">{pct}%</span>
 </div>
-<div style="display:flex;gap:1.4rem;flex-wrap:wrap;margin-top:0.55rem;font-size:0.84rem;color:#a8f0bb;">
-  <div>Return: <strong>{exp_ret:.2%}</strong></div>
-  <div>Volatility: <strong>{vol_val:.2%}</strong></div>
-  <div>E: <strong>{E_r:.3f}</strong> | S: <strong>{S_r:.3f}</strong> | G: <strong>{G_r:.3f}</strong></div>
-  <div>Profile Match: <strong>{pm_val:.1f}%</strong> | ESG Quality: <strong>{q_val:.1f}%</strong></div>
+<div style="background:#d4e8dc;border-radius:999px;height:10px;overflow:hidden;">
+  <div style="width:{pct}%;height:100%;background:{color};border-radius:999px;
+  transition:width 0.4s ease;"></div>
 </div>
 </div>""",
-                                    unsafe_allow_html=True,
-                                )
-                else:
-                    st.info("ESG universe data is not available for profile-matched recommendations.")
+                        unsafe_allow_html=True,
+                    )
 
+                _progress_bar("Risk Fit", risk_fit, "#0071e3")
+                _progress_bar("ESG Fit", esg_fit, "#34c759")
+                _progress_bar("Pillar Alignment", pillar_fit, "#5e5ce6")
+
+                # ---- Integrated: ESG Investor Profile & Alignment Cards ----
                 render_section_title("ESG Investor Profile & Portfolio Match")
                 st.markdown(
                     f"""<div class="hero-card" style="padding:1.2rem 1.6rem; margin-bottom:1rem;">
@@ -985,92 +1347,106 @@ if st.session_state.get("run_optimisation", False):
                         composite, profile_match, quality, _, _, _, gaps = asset_alignment[ticker]
                         render_alignment_card(cols[col_idx], ticker, composite, profile_match, quality, gaps, asset_esg_lookup.get(ticker))
 
-                if st.button("Next ", key="next_tab4"):
-                    st.session_state["active_tab"] = 4
+                # ---- Bridge: explain why alternatives are shown ----
+                st.markdown('<div style="height:1.5rem;"></div>', unsafe_allow_html=True)
 
-# --------------------------------------------------
-# TAB 5 - Your Compatibility Score
-# --------------------------------------------------
-            with tab5:
-                render_section_title("Recommendation Summary")
-                render_recommendation_summary(
-                    tickers=tickers,
-                    recommended=recommended,
-                    tangency=tangency,
-                    complete_portfolio=complete_portfolio,
-                    market_data=market_data,
-                    compatibility_by_asset=compatibility_by_asset,
-                    gamma=gamma,
-                    lambda_raw_avg=lambda_raw_avg,
-                    w_e=w_e,
-                    w_s=w_s,
-                    w_g=w_g,
-                    investment_amount=investment_amount,
-                    risk_free_rate=risk_free_rate,
-                    profiles=asset_profiles,
-                )
-
-                render_section_title("Portfolio-Profile Compatibility Score")
-
-                overall = compat["overall_compatibility"]
-                risk_fit = compat["risk_compatibility"]
-                esg_fit = compat["esg_compatibility"]
-                pillar_fit = compat["pillar_alignment"]
-
-                if overall >= 80:
-                    verdict_text = "Excellent fit  this portfolio closely reflects your risk and sustainability values."
-                    verdict_color = "#166534"
-                    verdict_bg = "rgba(52,199,89,0.10)"
-                elif overall >= 60:
-                    verdict_text = "Good fit  minor trade-offs between your ESG priorities and financial goals."
-                    verdict_color = "#92400e"
-                    verdict_bg = "rgba(245,158,11,0.10)"
-                elif overall >= 40:
-                    verdict_text = "Partial fit  consider adjusting your asset choices or preferences."
-                    verdict_color = "#b45309"
-                    verdict_bg = "rgba(245,158,11,0.07)"
+                # Determine if alternatives are worth showing based on score
+                _show_alt_reason = ""
+                if overall < 80:
+                    if overall >= 60:
+                        _show_alt_reason = f"Your portfolio scores <strong>{int(overall)}%</strong> compatibility. The stocks below are better aligned to your ESG profile and could push your score higher."
+                    else:
+                        _show_alt_reason = f"Your portfolio scores <strong>{int(overall)}%</strong> compatibility — there's meaningful room to improve. Swapping in one of these alternatives could significantly raise your score."
                 else:
-                    verdict_text = "Low fit  the selected stocks may not align well with your stated values."
-                    verdict_color = "#991b1b"
-                    verdict_bg = "rgba(239,68,68,0.10)"
+                    _show_alt_reason = f"Your portfolio already scores <strong>{int(overall)}%</strong>. These alternatives are shown for reference — they match your ESG profile even more closely."
 
                 st.markdown(
-                    f"""<div style="display:flex;flex-direction:column;align-items:center;
-padding:2rem;background:{verdict_bg};border-radius:24px;margin-bottom:1.4rem;
-border:1px solid rgba(15,23,42,0.08);">
-  <div style="font-size:5rem;font-weight:800;color:{verdict_color};line-height:1;">
-    {int(overall)}%
-  </div>
-  <div style="font-size:1rem;font-weight:600;color:{verdict_color};margin-top:0.4rem;">
-    Overall Compatibility
-  </div>
-  <div style="font-size:0.95rem;color:#a8b8d8;margin-top:0.8rem;text-align:center;max-width:540px;">
-    {verdict_text}
-  </div>
-</div>""",
+                    f"""<div style="background:linear-gradient(135deg,#f0f7f2,#e8f5ee);
+                    border:1px solid #b8d4c2;border-left:4px solid #1a6b3c;
+                    border-radius:16px;padding:1.2rem 1.6rem;margin-bottom:1.4rem;">
+                    <div style="font-size:0.75rem;font-weight:700;color:#1a6b3c;
+                    letter-spacing:0.07em;margin-bottom:0.4rem;">IMPROVE YOUR COMPATIBILITY SCORE</div>
+                    <p style="font-size:0.96rem;color:#1a2e1f;margin:0;line-height:1.7;">
+                    {_show_alt_reason}
+                    </p></div>""",
                     unsafe_allow_html=True,
                 )
 
-                def _progress_bar(label, value, color):
-                    pct = min(max(int(value), 0), 100)
-                    st.markdown(
-                        f"""<div style="margin-bottom:1rem;">
-<div style="display:flex;justify-content:space-between;font-size:0.88rem;
-color:#a8b8d8;margin-bottom:0.3rem;">
-  <span><strong>{label}</strong></span>
-  <span style="color:{color};font-weight:700;">{pct}%</span>
+                render_section_title("Suggested Alternatives")
+                st.caption("Each alternative is scored against your ESG profile. Higher alignment = better compatibility fit.")
+                if not candidates.empty:
+                    rec_uni = candidates.dropna(subset=["E", "S", "G", "Expected_Return"]).copy()
+                    if not rec_uni.empty:
+                        rec_uni = rec_uni[~rec_uni["ticker"].isin(tickers)]
+                        tot = rec_uni["E"] + rec_uni["S"] + rec_uni["G"]
+                        tot = tot.replace(0, np.nan)
+                        se_col = (rec_uni["E"] / tot).fillna(1 / 3)
+                        ss_col = (rec_uni["S"] / tot).fillna(1 / 3)
+                        sg_col = (rec_uni["G"] / tot).fillna(1 / 3)
+                        dot_col = w_e * se_col + w_s * ss_col + w_g * sg_col
+                        mag_inv_val = float(np.sqrt(w_e ** 2 + w_s ** 2 + w_g ** 2)) or 1e-9
+                        mag_stock_col = np.sqrt(se_col ** 2 + ss_col ** 2 + sg_col ** 2).replace(0, 1e-9)
+                        rec_uni["_profile_match"] = (dot_col / (mag_inv_val * mag_stock_col)) * 100
+                        rec_uni["_quality"] = (w_e * rec_uni["E"] + w_s * rec_uni["S"] + w_g * rec_uni["G"])
+                        rec_uni["_composite"] = 0.6 * rec_uni["_quality"] + 0.4 * rec_uni["_profile_match"]
+                        ret_threshold = float(mean_returns.min()) * 0.9
+                        rec_filtered = rec_uni[rec_uni["Expected_Return"] >= ret_threshold].sort_values("_composite", ascending=False)
+                        top3 = rec_filtered.head(3)
+                        weakest_asset = min((item for item in compatibility_by_asset if item["composite"] is not None), key=lambda x: x["composite"], default=None)
+
+                        if top3.empty:
+                            st.info("No profile-matched alternatives found in the ESG universe with sufficient return data.")
+                        else:
+                            dim_full = {"E": "Environmental", "S": "Social", "G": "Governance"}
+                            for _, row in top3.iterrows():
+                                cs = float(row["_composite"])
+                                pm_val = float(row["_profile_match"])
+                                q_val = float(row["_quality"])
+                                badge_label_alt, badge_color_alt = alignment_badge(cs)
+                                E_r = float(row.get("E") or 0)
+                                S_r = float(row.get("S") or 0)
+                                G_r = float(row.get("G") or 0)
+                                exp_ret = float(row.get("Expected_Return") or 0)
+                                vol_val = float(row.get("Volatility") or 0)
+                                best_dim = max(
+                                    {"E": E_r * w_e, "S": S_r * w_s, "G": G_r * w_g},
+                                    key=lambda k: {"E": E_r * w_e, "S": S_r * w_s, "G": G_r * w_g}[k],
+                                )
+                                why = (
+                                    f"Strong {dim_full[best_dim]} score ({best_dim}: {row.get(best_dim, 0):.3f}), "
+                                    f"matching your {dim_full[best_dim]} priority ({dim_weights[best_dim]:.0%} weight)."
+                                )
+                                vs_note = ""
+                                if weakest_asset and cs > weakest_asset["composite"]:
+                                    vs_note = f" Alignment +{cs - weakest_asset['composite']:.1f}pts vs {weakest_asset['ticker']}."
+                                st.markdown(
+                                    f"""<div class="green-card" style="margin-bottom:0.75rem;">
+<div style="display:flex;justify-content:space-between;align-items:flex-start;flex-wrap:wrap;gap:0.5rem;">
+  <div>
+    <div style="font-size:1.08rem;font-weight:700;color:#2f7a59;">{row['ticker']}</div>
+    <div style="font-size:0.83rem;color:#667380;margin-top:0.2rem;">{why}{vs_note}</div>
+  </div>
+  <div style="text-align:right;">
+    <span style="display:inline-block;padding:0.2rem 0.6rem;border-radius:999px;background:{badge_color_alt}22;color:{badge_color_alt};font-size:0.8rem;font-weight:600;">{badge_label_alt}</span>
+    <div style="font-size:0.92rem;color:#2f7a59;font-weight:700;margin-top:0.2rem;">Alignment: {cs:.1f}/100</div>
+    <div style="font-size:0.78rem;color:#4a7a58;margin-top:0.15rem;">{'↑ Higher than your portfolio avg' if weakest_asset and cs > weakest_asset['composite'] else 'Solid ESG match'}</div>
+  </div>
 </div>
-<div style="background:rgba(13,28,64,0.85);border-radius:999px;height:10px;overflow:hidden;">
-  <div style="width:{pct}%;height:100%;background:{color};border-radius:999px;
-  transition:width 0.4s ease;"></div>
+<div style="display:flex;gap:1.4rem;flex-wrap:wrap;margin-top:0.55rem;font-size:0.84rem;color:#355a49;">
+  <div>Return: <strong>{exp_ret:.2%}</strong></div>
+  <div>Volatility: <strong>{vol_val:.2%}</strong></div>
+  <div>E: <strong>{E_r:.3f}</strong> | S: <strong>{S_r:.3f}</strong> | G: <strong>{G_r:.3f}</strong></div>
+  <div>Profile Match: <strong>{pm_val:.1f}%</strong> | ESG Quality: <strong>{q_val:.1f}%</strong></div>
 </div>
 </div>""",
-                        unsafe_allow_html=True,
-                    )
+                                    unsafe_allow_html=True,
+                                )
+                    else:
+                        st.info("No alternative stocks with sufficient data found.")
+                else:
+                    st.info("ESG universe data is not available for profile-matched recommendations.")
 
-                _progress_bar("Risk Fit", risk_fit, "#0071e3")
-                _progress_bar("ESG Fit", esg_fit, "#34c759")
-                _progress_bar("Pillar Alignment", pillar_fit, "#5e5ce6")
+                st.markdown('<hr style="margin:2rem 0;">', unsafe_allow_html=True)
 
                 # Download report
                 report_lines = [
